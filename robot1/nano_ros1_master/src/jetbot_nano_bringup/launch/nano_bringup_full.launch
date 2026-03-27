@@ -11,19 +11,42 @@
   <arg name="lidar_serial_port" default="/dev/ttyUSB0" />
   <!-- Many RPLidar A1/A2M8 need 115200; try 256000 if yours works at higher baud -->
   <arg name="lidar_serial_baudrate" default="115200" />
+  <!-- position_scale: raw int32 -> meters. -->
+  <!-- JetBot Pro firmware typically sends position in millimeters, so 0.001 is the correct default. -->
+  <!-- If your firmware uses microns, override at launch with: position_scale:=0.000001 -->
+  <arg name="position_scale" default="0.001" />
 
   <!-- ========== JETBOT PRO MOTOR DRIVER (Python) ========== -->
-  <node pkg="jetbot_nano_bringup"
-        type="jetbot_motor_driver.py"
-        name="jetbot_motor_driver"
-        output="screen"
-        respawn="true">
-    <param name="port_name" value="/dev/ttyACM0"/>
-    <param name="baud_rate" value="115200"/>
-    <param name="linear_correction" value="1.0"/>
-    <param name="angular_correction" value="1.0"/>
-    <param name="cmd_timeout" value="0.5"/>
-  </node>
+  <!-- When use_odom_dummy:=true, remap motor driver odom to /odom_raw so only dummy provides /odom -->
+  <group if="$(arg use_odom_dummy)">
+    <node pkg="jetbot_nano_bringup"
+          type="jetbot_motor_driver.py"
+          name="jetbot_motor_driver"
+          output="screen"
+          respawn="true">
+      <remap from="/odom" to="/odom_raw"/>
+      <param name="port_name" value="/dev/ttyACM0"/>
+      <param name="baud_rate" value="115200"/>
+      <param name="linear_correction" value="1.0"/>
+      <param name="angular_correction" value="1.0"/>
+      <param name="cmd_timeout" value="0.5"/>
+      <param name="position_scale" value="$(arg position_scale)"/>
+    </node>
+  </group>
+  <group unless="$(arg use_odom_dummy)">
+    <node pkg="jetbot_nano_bringup"
+          type="jetbot_motor_driver.py"
+          name="jetbot_motor_driver"
+          output="screen"
+          respawn="true">
+      <param name="port_name" value="/dev/ttyACM0"/>
+      <param name="baud_rate" value="115200"/>
+      <param name="linear_correction" value="1.0"/>
+      <param name="angular_correction" value="1.0"/>
+      <param name="cmd_timeout" value="0.5"/>
+      <param name="position_scale" value="$(arg position_scale)"/>
+    </node>
+  </group>
 
   <!-- ========== SENSOR NODES ========== -->
   
@@ -34,6 +57,7 @@
     <param name="frame_id" type="string" value="laser"/>
     <param name="inverted" type="bool" value="false"/>
     <param name="angle_compensate" type="bool" value="true"/>
+    <param name="initial_reset" type="bool" value="true"/>
     <remap from="scan" to="/scan"/>
   </node>
   <node pkg="jetbot_nano_bringup" type="lidar_dummy_node.py" name="nano_lidar_dummy" output="screen" unless="$(arg use_lidar)">
@@ -68,6 +92,18 @@
     <param name="rate" value="5.0" />
   </node>
 
+  <!-- LiDAR defaults tuned for stable autonomous stop behavior -->
+  <!-- Restored stable calibration for this robot mount (user-validated). -->
+  <arg name="lidar_angle_offset_deg" default="164" />
+  <!-- Ignore very-near phantom reflections from chassis/cable/noise -->
+  <arg name="min_valid_range" default="0.30" />
+  <!-- Stop when confirmed obstacle is within 0.5m -->
+  <arg name="obstacle_threshold" default="0.5" />
+  <!-- Reasonable front cone; not too wide to avoid side-wall false stops -->
+  <arg name="forward_sector_deg" default="120" />
+  <!-- Robustness against single-beam LiDAR outliers -->
+  <arg name="obstacle_min_points" default="2" />
+  <arg name="obstacle_confirm_cycles" default="2" />
   <!-- ========== XML-RPC SERVER (gets camera from /nano/camera/image_compressed) ========== -->
   <node pkg="jetbot_nano_bringup"
         type="xmlrpc_server_nano_realtime.py"
@@ -75,6 +111,9 @@
         output="screen"
         respawn="true"
         respawn_delay="3">
+    <param name="lidar_angle_offset_deg" value="$(arg lidar_angle_offset_deg)" />
+    <param name="min_valid_range" value="$(arg min_valid_range)" />
+    <param name="forward_sector_deg" value="$(arg forward_sector_deg)" />
   </node>
 
   <!-- Motor Service Server (backup) -->
@@ -90,10 +129,9 @@
 
   <!-- ========== AUTONOMOUS DRIVER (move when clear, stop when obstacle < threshold) ========== -->
   <!-- front sector only: side/rear obstacles ignored so robot resumes when path ahead is clear -->
+  <!-- Use same lidar_angle_offset_deg for autonomous driver -->
   <arg name="use_autonomous" default="true" />
-  <arg name="obstacle_threshold" default="0.5" />
-  <arg name="forward_sector_deg" default="90" />
-  <arg name="forward_angle_offset_deg" default="0" />
+  <arg name="forward_angle_offset_deg" default="$(arg lidar_angle_offset_deg)" />
   <node pkg="jetbot_nano_bringup"
         type="autonomous_driver_node.py"
         name="autonomous_driver"
@@ -101,8 +139,11 @@
         respawn="true"
         if="$(arg use_autonomous)">
     <param name="obstacle_threshold" value="$(arg obstacle_threshold)" />
+    <param name="min_valid_range" value="$(arg min_valid_range)" />
     <param name="forward_sector_deg" value="$(arg forward_sector_deg)" />
     <param name="forward_angle_offset_deg" value="$(arg forward_angle_offset_deg)" />
+    <param name="obstacle_min_points" value="$(arg obstacle_min_points)" />
+    <param name="obstacle_confirm_cycles" value="$(arg obstacle_confirm_cycles)" />
     <param name="forward_speed" value="0.2" />
     <param name="rate" value="10.0" />
   </node>

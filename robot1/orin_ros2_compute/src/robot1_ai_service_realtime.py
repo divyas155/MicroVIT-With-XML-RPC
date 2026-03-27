@@ -9,7 +9,7 @@ USAGE:
   1. Copy this file to Orin: ~/robot1_ai_package/
   2. Ensure Nano is running xmlrpc_server_nano_realtime.py
   3. Set environment variables:
-     export NANO_IP=10.13.68.184
+     export NANO_IP=10.131.114.184
      export NANO_PORT=8000
   4. Run: python3 robot1_ai_service_realtime.py --simulation
 """
@@ -136,9 +136,9 @@ class Robot1AIServiceRealtime:
         self.ollama_model = os.getenv('OLLAMA_MODEL') or _cfg['ollama_model']
         self.mqtt_broker_host = os.getenv('MQTT_BROKER_HOST') or _cfg['broker_host']
         self.mqtt_broker_port = int(os.getenv('MQTT_BROKER_PORT') or _cfg['broker_port'])
-        # Prefer device_config.yaml nano_host. Fallback to NANO_IP env or 10.13.68.184.
+        # Prefer device_config.yaml nano_host. Fallback to NANO_IP env or 10.131.114.184.
         # Fix: 172.27.x.x is often wrong (Docker/bridge); use standard Nano LAN IP.
-        _default_nano = '10.13.68.184'
+        _default_nano = '10.131.114.184'
         _cfg_ip = _nano_ip_from_config()
         _env_ip = os.getenv('NANO_IP')
         self.nano_ip = _cfg_ip or _env_ip or _default_nano
@@ -160,6 +160,11 @@ class Robot1AIServiceRealtime:
         self._mqtt_connected = False
         self.detection_count = 0
         self.nano_xmlrpc = None
+        # If Nano XML-RPC is down at Orin startup, we should keep retrying
+        # instead of permanently falling back to simulated/dummy sensors.
+        self._last_nano_reconnect_attempt_ts = 0.0
+        self._nano_reconnect_cooldown_sec = float(os.getenv('NANO_XMLRPC_RECONNECT_COOLDOWN_SEC', '5'))
+        self._nano_reconnect_timeout_sec = float(os.getenv('NANO_XMLRPC_RECONNECT_TIMEOUT_SEC', '2'))
         # Keep last known odometry so we can fall back if Nano odom disappears mid-run.
         self._last_odom = {"x": 0.0, "y": 0.0, "z": 0.0, "theta": 0.0, "linear_v": 0.0, "angular_v": 0.0, "source": "FALLBACK"}
         # Keep last known LiDAR so we can fall back if Nano /scan disappears mid-run.
@@ -230,12 +235,19 @@ class Robot1AIServiceRealtime:
                     self.nano_ip, self.nano_port, self.mqtt_broker_host, self.mqtt_broker_port,
                     self.ollama_host, self.ollama_model)
     
-    def setup_xmlrpc(self):
-        """Setup XML-RPC connection to Nano for REAL camera/LiDAR/odom. Uses 10s timeout so startup does not hang if Nano is down."""
+    def setup_xmlrpc(self, timeout_sec: float = 10.0):
+        """Setup XML-RPC connection to Nano for REAL camera/LiDAR/odom.
+        
+        We keep this timeout small during reconnect attempts so the detection loop
+        stays responsive if Nano is temporarily restarting.
+        """
         nano_url = f'http://{self.nano_ip}:{self.nano_port}'
-        logger.info("Attempting XML-RPC connection to Nano at %s:%s (timeout 10s)...", self.nano_ip, self.nano_port)
+        logger.info(
+            "Attempting XML-RPC connection to Nano at %s:%s (timeout %.1fs)...",
+            self.nano_ip, self.nano_port, float(timeout_sec)
+        )
         try:
-            transport = TimeoutXMLRPCTransport(timeout=10)
+            transport = TimeoutXMLRPCTransport(timeout=timeout_sec)
             self.nano_xmlrpc = xmlrpc.client.ServerProxy(nano_url, transport=transport)
 
             # Test connection (will raise or return within timeout)
@@ -263,6 +275,21 @@ class Robot1AIServiceRealtime:
             logger.error("❌ XML-RPC connection to Nano failed: %s: %s", exc_type, e)
             logger.warning("   From Orin run: ping %s  and  nc -zv %s %s . AI will use test image/fallback until Nano is reachable.", self.nano_ip, self.nano_ip, self.nano_port)
             self.nano_xmlrpc = None
+
+    def maybe_reconnect_nano_xmlrpc(self) -> bool:
+        """Reconnect Nano XML-RPC if currently disconnected (cooldown + short timeout)."""
+        if self.nano_xmlrpc:
+            return True
+        now = time.time()
+        if (now - self._last_nano_reconnect_attempt_ts) < self._nano_reconnect_cooldown_sec:
+            return False
+        self._last_nano_reconnect_attempt_ts = now
+        logger.warning(
+            "Nano XML-RPC not connected to %s:%s — retrying (timeout %.1fs)...",
+            self.nano_ip, self.nano_port, self._nano_reconnect_timeout_sec
+        )
+        self.setup_xmlrpc(timeout_sec=self._nano_reconnect_timeout_sec)
+        return bool(self.nano_xmlrpc)
     
     def setup_mqtt(self):
         """Setup MQTT client"""
@@ -275,7 +302,7 @@ class Robot1AIServiceRealtime:
             logger.info(f"Connecting to MQTT broker at {self.mqtt_broker_host}:{self.mqtt_broker_port}...")
         except Exception as e:
             self._mqtt_connected = False
-            logger.error(f"MQTT connection failed: {e}. AI messages will NOT be published. Fix: ensure Controller mosquitto is running, MQTT_BROKER_HOST=10.13.68.48.")
+            logger.error(f"MQTT connection failed: {e}. AI messages will NOT be published. Fix: ensure Controller mosquitto is running, MQTT_BROKER_HOST=10.131.114.48.")
     
     def setup_ollama(self):
         """Setup Ollama AI service"""
@@ -473,11 +500,12 @@ class Robot1AIServiceRealtime:
             linear_v = 0.0 if not odom else float(odom.get("linear_v", 0.0))
             angular_v = 0.0 if not odom else float(odom.get("angular_v", 0.0))
             odom_source = "UNKNOWN" if not odom else odom.get("source", "UNKNOWN")
+            pose_text = self._safe_pose_text(x, y)
 
             prompt = f"""You are Robot {self.robot_id}.
 
 Current odometry:
-- Position: ({x:.2f}, {y:.2f})
+- Position: {pose_text}
 - Heading (theta): {theta:.3f} rad
 - Linear velocity: {linear_v:.3f} m/s
 - Angular velocity: {angular_v:.3f} rad/s
@@ -523,11 +551,12 @@ Make it sound like a robot reporting to other robots. Be engaging and specific a
             linear_v = 0.0 if not odom else float(odom.get("linear_v", 0.0))
             angular_v = 0.0 if not odom else float(odom.get("angular_v", 0.0))
             odom_source = "UNKNOWN" if not odom else odom.get("source", "UNKNOWN")
+            pose_text = self._safe_pose_text(x, y)
 
             prompt = f"""You are Robot {self.robot_id}.
 
 Current odometry:
-- Position: ({x:.2f}, {y:.2f})
+- Position: {pose_text}
 - Heading (theta): {theta:.3f} rad
 - Linear velocity: {linear_v:.3f} m/s
 - Angular velocity: {angular_v:.3f} rad/s
@@ -643,11 +672,28 @@ Make it sound like a robot reporting to other robots. Mention my motion if relev
         """Generate fallback message"""
         distance = lidar_data.get('nearest_distance', 'unknown')
         sensor_type = lidar_data.get('sensor_type', 'unknown')
-        return f"Robot {self.robot_id} at ({x:.1f}, {y:.1f}): {sensor_type} shows {distance}m to nearest obstacle."
+        return f"Robot {self.robot_id} at {self._safe_pose_text(x, y)}: {sensor_type} shows {distance}m to nearest obstacle."
+
+    def _safe_pose_text(self, x: float, y: float) -> str:
+        """Format odometry safely for human-readable messages."""
+        try:
+            xf = float(x)
+            yf = float(y)
+            # Odom spikes make messages unreadable; hide obvious outliers in text.
+            if abs(xf) > 100.0 or abs(yf) > 100.0:
+                return "(unavailable: odom outlier)"
+            return f"({xf:.2f}, {yf:.2f})"
+        except Exception:
+            return "(N/A, N/A)"
     
     def detect_obstacle_and_generate_message(self):
         """Main detection and AI message generation process. REAL SENSORS ONLY - skips when any sensor is dummy/fallback."""
         try:
+            # If Nano was not ready at startup (or restarted), keep retrying XML-RPC
+            # so we can resume REAL camera/LiDAR/odom cycles automatically.
+            if not self.nano_xmlrpc:
+                self.maybe_reconnect_nano_xmlrpc()
+
             # Get odometry — skip if not from real motor driver
             odom = self.get_real_odometry()
             if odom.get('source') not in ('REAL', 'MIXED'):
@@ -659,8 +705,9 @@ Make it sound like a robot reporting to other robots. Mention my motion if relev
             # Capture REAL image — skip if no real camera
             image_data = self.capture_camera_image()
             if not image_data:
-                logger.debug("Skipping cycle: no real camera image (REAL sensors only)")
-                return
+                logger.warning(
+                    "No REAL camera image from Nano (yet) — will publish obstacle event using LiDAR-only fallback message."
+                )
             
             # Get LiDAR data — skip if not from real RPLIDAR
             lidar_data = self.get_real_lidar_data()
@@ -670,17 +717,29 @@ Make it sound like a robot reporting to other robots. Mention my motion if relev
             logger.info(f"LiDAR ({lidar_data.get('sensor_type')}): {lidar_data.get('nearest_distance')}m")
             
             # Generate AI message
-            ai_message = self.generate_ai_message(image_data, x, y, lidar_data, odom=odom)
+            if image_data:
+                ai_message = self.generate_ai_message(image_data, x, y, lidar_data, odom=odom)
+            else:
+                ai_message = self.generate_fallback_message(x, y, lidar_data)
             
-            # Compute obstacle coordinates in world frame (for controller/helper delegation)
-            theta = float(odom.get('theta', 0.0))
+            # Compute obstacle coordinates: use RELATIVE (offset from robot) so Helper gets meters.
+            # Absolute world coords can be wrong (odom drift, wrong units). Relative = dist at angle.
             dist = float(lidar_data.get('nearest_distance', 0.5))
             dir_deg = float(lidar_data.get('obstacle_direction', 0.0))
             dir_rad = math.radians(dir_deg)
+            odom_ok = abs(x) < 100 and abs(y) < 100
+            theta = float(odom.get('theta', 0.0)) if odom_ok else 0.0  # Use theta=0 when odom bad
             global_angle = theta + dir_rad
-            obs_x = round(x + dist * math.cos(global_angle), 3)
-            obs_y = round(y + dist * math.sin(global_angle), 3)
-            obstacle_coordinates = {"x": obs_x, "y": obs_y}
+            obs_x_rel = dist * math.cos(global_angle)
+            obs_y_rel = dist * math.sin(global_angle)
+            # When odom bad: use relative only (assumes Robot1 at origin; both robots share origin at start)
+            if odom_ok:
+                obs_x = round(x + obs_x_rel, 3)
+                obs_y = round(y + obs_y_rel, 3)
+            else:
+                obs_x = round(obs_x_rel, 3)
+                obs_y = round(obs_y_rel, 3)
+            obstacle_coordinates = {"x": obs_x, "y": obs_y, "obstacle_distance": dist, "obstacle_angle_deg": dir_deg}
 
             # Create obstacle event (schema aligned with controller expectations)
             confidence = float(lidar_data.get('confidence', 0.5))
@@ -702,11 +761,22 @@ Make it sound like a robot reporting to other robots. Mention my motion if relev
                 "odometry_source": odom['source'],
                 "mode": "REALTIME"
             }
+            logger.info(
+                "TRACK_COORD [R1->CTRL] ctx=%s robot=(%.3f,%.3f,theta=%.3f) nearest=(dist=%.3f,angle=%.2f) obstacle=(%.3f,%.3f)",
+                obstacle_event["context_id"],
+                x,
+                y,
+                theta,
+                dist,
+                dir_deg,
+                obs_x,
+                obs_y,
+            )
             
             # Publish via MQTT
             topic = f"robots/{self.robot_id}/obstacle"
             if not getattr(self, '_mqtt_connected', False):
-                logger.error("❌ MQTT not connected — AI message NOT published. Fix: ensure MQTT_BROKER_HOST=10.13.68.48 (Controller), mosquitto running on Controller.")
+                logger.error("❌ MQTT not connected — AI message NOT published. Fix: ensure MQTT_BROKER_HOST=10.131.114.48 (Controller), mosquitto running on Controller.")
             else:
                 self.mqtt_client.publish(topic, json.dumps(obstacle_event), qos=1)
                 logger.info("Published REALTIME obstacle event (FULL):\n%s", ai_message.strip())
@@ -721,12 +791,17 @@ Make it sound like a robot reporting to other robots. Mention my motion if relev
         time.sleep(2)  # Allow MQTT to connect before first cycle
         try:
             while True:
+                cycle_start = time.time()
                 try:
                     self.detect_obstacle_and_generate_message()
                 except Exception as e:
                     logger.error("Detection cycle failed (will retry): %s", e)
+                # Keep a stable generation cadence: interval is interpreted as
+                # "start a new cycle every N seconds", not "sleep N seconds after completion".
+                elapsed = time.time() - cycle_start
+                sleep_for = max(0.0, float(interval) - elapsed)
                 try:
-                    time.sleep(interval)
+                    time.sleep(sleep_for)
                 except KeyboardInterrupt:
                     raise
         except KeyboardInterrupt:

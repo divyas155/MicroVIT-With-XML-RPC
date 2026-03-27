@@ -40,10 +40,10 @@ Each component runs independent local AI using Ollama with lightweight models.
 ### Network Setup
 
 Default IPs (update in config files):
-- Nano: `10.13.68.184`
-- Orin: `10.13.68.159`
-- Controller: `10.13.68.48`
-- Helper Robot: `10.13.68.XXX` (update if using)
+- Nano: `10.131.114.184`
+- Orin: `10.131.114.159`
+- Controller: `10.131.114.48`
+- Helper Robot: `10.131.114.23`
 
 ### Installation Steps
 
@@ -51,10 +51,10 @@ Default IPs (update in config files):
 
 ```bash
 # SSH to Nano
-ssh jetbot@10.13.68.184
+ssh jetbot@10.131.114.184
 
 # Copy MicroVIT folder to Nano
-scp -r MicroVIT/robot1/nano_ros1_master jetbot@10.13.68.184:~/MicroVIT/robot1/
+scp -r MicroVIT/robot1/nano_ros1_master jetbot@10.131.114.184:~/MicroVIT/robot1/
 
 # Build ROS workspace
 cd ~/MicroVIT/robot1/nano_ros1_master
@@ -73,11 +73,11 @@ source devel/setup.bash
 
 ```bash
 # SSH to Orin
-ssh jetbot@10.13.68.159
+ssh jetbot@10.131.114.159
 
 # Copy MicroVIT folder to Orin
-scp -r MicroVIT/robot1/orin_ros2_compute jetbot@10.13.68.159:~/MicroVIT/robot1/
-scp -r MicroVIT/common jetbot@10.13.68.159:~/MicroVIT/
+scp -r MicroVIT/robot1/orin_ros2_compute jetbot@10.131.114.159:~/MicroVIT/robot1/
+scp -r MicroVIT/common jetbot@10.131.114.159:~/MicroVIT/
 
 # Setup Python environment
 cd ~/MicroVIT/robot1/orin_ros2_compute
@@ -152,6 +152,382 @@ OLLAMA_NO_GPU=1 ollama pull qwen2.5:0.5b
 # Run in development mode
 ./scripts/run_dev.sh
 ```
+
+## Step-by-Step Commands (File Transfer & System Start)
+
+Also available as standalone doc: [docs/STEP_BY_STEP_COMMANDS.md](docs/STEP_BY_STEP_COMMANDS.md)
+
+Run each step in order from project root. **IPs:** Controller `10.131.114.48`, Nano `10.131.114.184`, Orin `10.131.114.159`, Helper `10.131.114.23`. User `pi` on Controller, `jetbot` on others.
+
+---
+
+### PART A: WITHOUT SLAM (Full AI Mode)
+
+#### A1. File Transfer (from Mac)
+
+```bash
+./setup_ssh_keys.sh
+scp -r controller_rpi common pi@10.131.114.48:~/MicroVIT/
+scp -r robot1/nano_ros1_master jetbot@10.131.114.184:~/MicroVIT/robot1/
+./COPY_TO_ORIN.sh
+./COPY_TO_HELPER.sh
+```
+
+#### A2. One-Time Setup on Devices (if first time)
+
+**On Nano:**
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/robot1/nano_ros1_master
+source /opt/ros/melodic/setup.bash
+catkin_make
+source devel/setup.bash
+```
+
+**On Orin:**
+```bash
+ssh jetbot@10.131.114.159
+cd ~/MicroVIT/robot1/orin_ros2_compute
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+ollama pull qwen2.5:0.5b
+```
+
+**On Controller:**
+```bash
+ssh pi@10.131.114.48
+cd ~/MicroVIT/controller_rpi
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+```
+
+**On Helper:**
+```bash
+ssh jetbot@10.131.114.23
+cd ~/MicroVIT/helper_robot
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+nano ~/MicroVIT/helper_robot/config/.env   # Set MQTT_BROKER_HOST=10.131.114.48, ROBOT_ID=jetson2
+```
+
+#### A3. Start System (Without SLAM, no extra launch args)
+
+Run these exactly in order.
+
+**Terminal 0 — Mac (copy latest files first):**
+```bash
+cd "/Users/divya/.cursor/worktrees/MicroVIT_model_change/omi"
+bash COPY_TO_CONTROLLER.sh
+bash COPY_TO_NANO_AND_RESTART.sh
+bash COPY_TO_ORIN.sh
+bash COPY_TO_HELPER.sh
+```
+
+**Terminal 1 — Controller:**
+```bash
+ssh pi@10.131.114.48
+cd ~/MicroVIT/controller_rpi
+[ -d venv ] && source venv/bin/activate || true
+sudo systemctl restart mosquitto
+pkill -f controller_ai_service.py 2>/dev/null || true
+python3 src/controller_ai_service.py
+```
+Leave running.
+
+**Terminal 2 — Nano:**
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/robot1/nano_ros1_master
+source /opt/ros/melodic/setup.bash
+source devel/setup.bash
+pkill -f roslaunch 2>/dev/null || true
+roslaunch jetbot_nano_bringup nano_bringup_full.launch
+```
+Leave running.
+
+**Terminal 3 — Orin:**
+```bash
+ssh jetbot@10.131.114.159
+cd ~/MicroVIT/robot1/orin_ros2_compute
+[ -d venv ] && source venv/bin/activate || true
+set -a; [ -f config/.env ] && . config/.env; set +a
+pkill -f "ollama serve" 2>/dev/null || true
+OLLAMA_HOST=0.0.0.0:11434 OLLAMA_NO_GPU=1 nohup ollama serve >/tmp/ollama_orin.log 2>&1 &
+sleep 3
+pkill -f robot1_ai_service_realtime.py 2>/dev/null || true
+python3 src/robot1_ai_service_realtime.py
+```
+Leave running.
+
+**Terminal 4 — Helper:**
+```bash
+ssh jetbot@10.131.114.23
+cd ~/MicroVIT/helper_robot
+[ -f config/.env ] || cp config/.env.template config/.env
+[ -d venv ] && source venv/bin/activate || true
+pkill -f helper_robot_ai_service.py 2>/dev/null || true
+bash scripts/start_helper_full.sh
+```
+Leave running.
+
+**Terminal 5 — Mac (overall natural-language monitor):**
+```bash
+cd "/Users/divya/.cursor/worktrees/MicroVIT_model_change/omi" && \
+mosquitto_sub -h 10.131.114.48 -v \
+  -t "robots/jetson1/obstacle" \
+  -t "robots/jetson2/command" \
+  -t "robots/jetson2/status" | \
+python3 -u tools/monitor_natural_language.py
+```
+
+---
+
+### PART B: WITH SLAM
+
+Choose one: **B1** (static map), **B2** (LIVE SLAM), or **B3** (SLAM+AI).
+
+#### B. File Transfer (from Mac)
+
+```bash
+./setup_ssh_keys.sh
+scp -r controller_rpi common pi@10.131.114.48:~/MicroVIT/
+scp -r helper_obstacle_relay pi@10.131.114.48:~/MicroVIT/
+scp -r robot1/nano_ros1_master jetbot@10.131.114.184:~/MicroVIT/robot1/
+scp -r helper_obstacle_relay jetbot@10.131.114.184:~/MicroVIT/
+./COPY_SLAM_TO_NANO.sh
+./COPY_TO_HELPER.sh
+./COPY_SLAM_TO_HELPER.sh
+scp -r helper_obstacle_relay jetbot@10.131.114.23:~/MicroVIT/
+./COPY_TO_ORIN.sh   # for SLAM+AI only
+```
+
+**On Nano and Helper — install SLAM packages:**
+```bash
+ssh jetbot@10.131.114.184
+sudo apt install -y ros-melodic-gmapping ros-melodic-map-server ros-melodic-amcl ros-melodic-tf2-geometry-msgs
+exit
+ssh jetbot@10.131.114.23
+sudo apt install -y ros-melodic-gmapping ros-melodic-map-server ros-melodic-amcl ros-melodic-tf2-geometry-msgs
+exit
+```
+
+---
+
+#### B1. SLAM with Static Map (Relay Mode)
+
+**Build map (one-time, on Nano):**
+
+Terminal 1 — Nano bringup:
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/robot1/nano_ros1_master
+source devel/setup.bash
+roslaunch jetbot_nano_bringup nano_bringup_full.launch use_lidar:=true
+```
+Leave running.
+
+Terminal 2 — GMapping:
+```bash
+ssh jetbot@10.131.114.184
+source /opt/ros/melodic/setup.bash
+export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:~/MicroVIT/slam_support
+roslaunch slam_support robot1_slam_build.launch
+```
+Leave running. Drive Robot1 around to build map.
+
+When done, save map:
+```bash
+ssh jetbot@10.131.114.184
+source /opt/ros/melodic/setup.bash
+rosrun map_server map_saver -f ~/MicroVIT/slam_support/maps/shared_map
+```
+
+Copy map to Helper (from Mac):
+```bash
+./COPY_SLAM_TO_HELPER.sh
+```
+
+**Start system (SLAM static map):**
+
+Terminal 1 — Controller:
+```bash
+ssh pi@10.131.114.48
+sudo systemctl start mosquitto
+cd ~/MicroVIT/helper_obstacle_relay
+python2 scripts/controller_receiver_relay_node.py
+```
+Leave running.
+
+Terminal 2 — Nano bringup:
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/robot1/nano_ros1_master
+source devel/setup.bash
+roslaunch jetbot_nano_bringup nano_bringup_full.launch use_lidar:=true
+```
+Leave running.
+
+Terminal 3 — Nano SLAM:
+```bash
+ssh jetbot@10.131.114.184
+source /opt/ros/melodic/setup.bash
+export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:~/MicroVIT/slam_support
+roslaunch slam_support robot1_slam.launch
+```
+Leave running.
+
+Terminal 4 — Nano relay:
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/slam_support
+./scripts/run_nano_relay_slam.sh
+```
+Leave running.
+
+Terminal 5 — Helper motor:
+```bash
+ssh jetbot@10.131.114.23
+cd ~/MicroVIT/helper_obstacle_relay
+./helper_motor_driver/run_helper_motor.sh
+```
+Leave running.
+
+Terminal 6 — Helper SLAM:
+```bash
+ssh jetbot@10.131.114.23
+export ROS_MASTER_URI=http://10.131.114.184:11311
+export ROS_IP=$(hostname -I | awk '{print $1}')
+source /opt/ros/melodic/setup.bash
+export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:~/MicroVIT/slam_support
+roslaunch slam_support helper_slam.launch
+```
+Leave running.
+
+Terminal 7 — Helper MQTT + goal receiver:
+```bash
+ssh jetbot@10.131.114.23
+export ROS_MASTER_URI=http://10.131.114.184:11311
+export ROS_IP=$(hostname -I | awk '{print $1}')
+cd ~/MicroVIT/slam_support
+./scripts/run_helper_slam.sh
+```
+Leave running.
+
+---
+
+#### B2. LIVE SLAM (Relay Mode, No Pre-Built Map)
+
+Skip map building. Use same start steps as B1, but in Terminal 3 use:
+```bash
+roslaunch slam_support robot1_slam_live.launch
+```
+And in Terminal 6 use:
+```bash
+roslaunch slam_support helper_slam_live.launch
+```
+
+---
+
+#### B3. SLAM+AI (Full AI with Live Map)
+
+Terminal 1 — Controller (AI, not relay):
+```bash
+ssh pi@10.131.114.48
+sudo systemctl start mosquitto
+sudo systemctl start controller-ai.service
+```
+
+Terminal 2 — Nano bringup:
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/robot1/nano_ros1_master
+source devel/setup.bash
+roslaunch jetbot_nano_bringup nano_bringup_full.launch use_lidar:=true
+```
+Leave running.
+
+Terminal 3 — Nano LIVE SLAM:
+```bash
+ssh jetbot@10.131.114.184
+source /opt/ros/melodic/setup.bash
+export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:~/MicroVIT/slam_support
+roslaunch slam_support robot1_slam_live.launch
+```
+Leave running.
+
+Terminal 4 — Nano relay (SLAM+AI):
+```bash
+ssh jetbot@10.131.114.184
+cd ~/MicroVIT/slam_support
+./scripts/run_nano_relay_slam_ai.sh
+```
+Leave running.
+
+Terminal 5 — Orin Ollama:
+```bash
+ssh jetbot@10.131.114.159
+OLLAMA_NO_GPU=1 ollama serve
+```
+Leave running.
+
+Terminal 6 — Orin SLAM+AI bridge (XML-RPC to Nano; no ROS on Orin):
+```bash
+ssh jetbot@10.131.114.159
+export NANO_IP=10.131.114.184
+export NANO_PORT=8000
+export MQTT_BROKER_HOST=10.131.114.48
+cd ~/MicroVIT/robot1/orin_ros2_compute
+python3 src/robot1_slam_ai_bridge.py
+```
+Leave running.
+
+Terminal 7 — Helper motor:
+```bash
+ssh jetbot@10.131.114.23
+cd ~/MicroVIT/helper_obstacle_relay
+./helper_motor_driver/run_helper_motor.sh
+```
+Leave running.
+
+Terminal 8 — Helper LIVE SLAM:
+```bash
+ssh jetbot@10.131.114.23
+export ROS_MASTER_URI=http://10.131.114.184:11311
+export ROS_IP=$(hostname -I | awk '{print $1}')
+source /opt/ros/melodic/setup.bash
+export ROS_PACKAGE_PATH=$ROS_PACKAGE_PATH:~/MicroVIT/slam_support
+roslaunch slam_support helper_slam_live.launch
+```
+Leave running.
+
+Terminal 9 — Helper AI service:
+```bash
+ssh jetbot@10.131.114.23
+export ROS_MASTER_URI=http://10.131.114.184:11311
+export ROS_IP=$(hostname -I | awk '{print $1}')
+export MQTT_BROKER_HOST=10.131.114.48
+export HELPER_CONFIG=config/device_config_slam_ai.yaml
+cd ~/MicroVIT/helper_robot
+python3 src/helper_robot_ai_service.py
+```
+Leave running.
+
+---
+
+#### Monitor (Mac)
+
+```bash
+# Without SLAM / SLAM+AI
+python3 tools/monitor_controller_messages.py --broker 10.131.114.48
+
+# SLAM relay modes
+mosquitto_sub -h 10.131.114.48 -t "helper_obstacle_relay/#" -t "robots/#" -t "controller/#" -v
+```
+
+---
 
 ## Production Deployment
 
@@ -264,7 +640,7 @@ python3 uart_read_test.py /dev/ttyUSB0 115200
 ## Troubleshooting
 
 See `docs/troubleshooting.md` for detailed troubleshooting guides including:
-- **LiDAR connection issues (80008000 / RESULT_OPERATION_TIMEOUT)** - See `docs/LIDAR_RESOLVE.md` and `docs/lidar_troubleshooting.md`; run `tools/lidar/detailed_lidar_checkup.sh` on the Nano.
+- **LiDAR connection issues (80008000 / RESULT_OPERATION_TIMEOUT)** - See `docs/LIDAR_RESOLVE.md`; run `tools/lidar/detailed_lidar_checkup.sh` on the Nano.
 - Camera initialization problems
 - ROS topic connectivity
 - MQTT broker connection
@@ -275,7 +651,7 @@ See `docs/troubleshooting.md` for detailed troubleshooting guides including:
 If `/scan` topic is not publishing:
 1. Run detailed checkup on Nano: `scp tools/lidar/detailed_lidar_checkup.sh jetbot@<nano-ip>:~/` then `bash ~/detailed_lidar_checkup.sh` (see `docs/LIDAR_RESOLVE.md`).
 2. Enable real LiDAR: `./tools/lidar/enable_real_lidar.sh enable 256000` (or `115200` if checkup shows that).
-3. See `docs/LIDAR_RESOLVE.md` and `docs/lidar_troubleshooting.md` for power/baud steps.
+3. See `docs/LIDAR_RESOLVE.md` for power/baud steps.
 
 ## Project Structure
 
@@ -283,6 +659,7 @@ If `/scan` topic is not publishing:
 MicroVIT/
 ├── README.md                    # This file
 ├── docs/                        # Documentation
+│   ├── STEP_BY_STEP_COMMANDS.md # File transfer & startup (With/Without SLAM)
 │   ├── architecture.md          # Detailed architecture
 │   ├── sequence_diagrams.md     # Message flow diagrams
 │   └── troubleshooting.md       # Troubleshooting guides

@@ -6,6 +6,7 @@ Uses Ollama with lightweight models for local AI processing
 """
 
 import json
+import threading
 import time
 import uuid
 import requests
@@ -67,9 +68,6 @@ class ControllerAIService:
             "status": "offline",
             "time": datetime.now().isoformat()
         }), qos=1, retain=True)
-        
-        # Setup Ollama
-        self.setup_ollama()
 
     def setup_ollama(self):
         """Setup Ollama AI service and pre-load the model so first obstacle gets a fast response."""
@@ -172,13 +170,43 @@ class ControllerAIService:
             ai_decision = self.get_ai_decision(data, natural_message, robot_id)
             
             if ai_decision:
-                logger.info(f"AI Decision: {ai_decision}")
+                self._log_ai_decision(ai_decision)
                 self.execute_ai_decision(ai_decision, data, robot_id)
             else:
                 logger.warning("No AI decision received")
                 
         except Exception as e:
             logger.error(f"Error handling obstacle event: {e}")
+
+    def _log_ai_decision(self, ai_decision: Dict[str, Any]):
+        """Log AI decision prominently so it's visible on terminal."""
+        action = ai_decision.get('action_type', '?')
+        target = ai_decision.get('target_robot', '?')
+        priority = ai_decision.get('priority', '?')
+        msg = ai_decision.get('message', '')
+        reasoning = ai_decision.get('reasoning', '')
+        sep = "=" * 60
+        logger.info("\n%s\n[AI DECISION] action=%s | target=%s | priority=%s\n  Message: %s\n  Reasoning: %s\n%s",
+                    sep, action, target, priority, msg or "(none)", reasoning or "(none)", sep)
+
+    def _fallback_ai_decision(self, obstacle_data: Dict[str, Any], reason: str) -> Dict[str, Any]:
+        """When Ollama is unreachable, still send Helper to investigate (keeps MQTT pipeline alive)."""
+        loc = obstacle_data.get('location', {})
+        obs = obstacle_data.get('obstacle_coordinates') or loc
+        msg = (
+            f"Controller fallback ({reason}): dispatch Helper to investigate obstacle at "
+            f"({obs.get('x', '?')}, {obs.get('y', '?')}). Start Ollama on Orin for full AI decisions."
+        )
+        logger.warning(msg)
+        return {
+            "decision": msg,
+            "target_robot": "jetson2",
+            "action_type": "investigation",
+            "reasoning": "fallback_ollama_unavailable",
+            "priority": "medium",
+            "confidence": 0.5,
+            "message": msg,
+        }
 
     def get_ai_decision(self, obstacle_data: Dict[str, Any], natural_message: str, robot_id: str) -> Dict[str, Any]:
         """Use local Ollama AI to analyze the situation and make a decision."""
@@ -192,17 +220,18 @@ class ControllerAIService:
             loc = obstacle_data.get('location', {})
             obs_coords = obstacle_data.get('obstacle_coordinates') or loc
             obs_type = obstacle_data.get('obstacle_type') or obstacle_data.get('message_type') or 'unknown'
+            robot_pos_text = self._safe_robot_position_text(loc)
             # Keep prompt short so Ollama on Pi can respond within timeout (qwen2.5 is slow)
             msg_preview = (natural_message[:280] + "...") if len(natural_message) > 280 else natural_message
             situation = (
                 f"Robot {robot_id} reported obstacle ({obs_type}, severity {obstacle_data.get('severity', 'medium')}). "
-                f"Robot position: ({loc.get('x', 'N/A')}, {loc.get('y', 'N/A')}). "
+                f"Robot position: {robot_pos_text}. "
                 f"Obstacle coordinates: ({obs_coords.get('x', 'N/A')}, {obs_coords.get('y', 'N/A')}). "
                 f"Summary: {msg_preview}\n\n"
                 "You must reply in two parts.\n"
                 "Part 1 - One short sentence in plain English for the human operator (what is happening and what you recommend). Do not use JSON here.\n"
                 "Part 2 - On the next line, only a JSON object with: action_type (investigation, obstacle_removal, reroute, or monitor), target_robot (robot1_orin or helper_robot), reasoning (brief), priority (high, medium, or low). "
-                "Use helper_robot for investigation/obstacle_removal so it navigates to the obstacle coordinates.\n"
+                "Use helper_robot for investigation, obstacle_removal, or monitor so it navigates to the obstacle coordinates.\n"
                 "Example Part 1: Recommend sending the robot to investigate the obstacle and adjust path if needed.\n"
                 "Example Part 2: {\"action_type\":\"investigation\",\"target_robot\":\"robot1_orin\",\"reasoning\":\"obstacle detected\",\"priority\":\"medium\"}"
             )
@@ -271,11 +300,32 @@ class ControllerAIService:
                 return self.parse_ai_response(ai_response)
             else:
                 logger.error(f"Ollama request failed: {response.status_code}")
+                return self._fallback_ai_decision(obstacle_data, f"HTTP {response.status_code}")
                 
         except Exception as e:
             logger.error(f"Error getting AI decision: {e}")
-        
-        return None
+            return self._fallback_ai_decision(obstacle_data, str(e)[:80])
+
+        return self._fallback_ai_decision(obstacle_data, "no_valid_response")
+
+    def _safe_robot_position_text(self, loc: Dict[str, Any]) -> str:
+        """Return readable robot position text; hide clearly invalid odometry spikes."""
+        if not isinstance(loc, dict):
+            return "(N/A, N/A)"
+        try:
+            x = loc.get("x")
+            y = loc.get("y")
+            if x is None or y is None:
+                return "(N/A, N/A)"
+            xf = float(x)
+            yf = float(y)
+            # WITHOUT-SLAM runs should be within a small local area.
+            # Very large values are odom corruption and confuse LLM output.
+            if abs(xf) > 100.0 or abs(yf) > 100.0:
+                return "(unavailable: odom outlier)"
+            return f"({xf:.3f}, {yf:.3f})"
+        except Exception:
+            return "(N/A, N/A)"
 
     def parse_ai_response(self, ai_response: str) -> Dict[str, Any]:
         """Parse AI response text to extract decision information."""
@@ -336,6 +386,10 @@ class ControllerAIService:
             
             # Map AI target names to MQTT robot IDs
             target_robot = {'helper_robot': 'jetson2', 'robot1_orin': 'jetson1', 'jetson1': 'jetson1', 'jetson2': 'jetson2'}.get(target_robot, target_robot)
+            # For investigation/obstacle_removal/monitor, always use Helper (jetson2) so it navigates to obstacle
+            if action_type in ('investigation', 'obstacle_removal', 'monitor') and target_robot != 'jetson2':
+                logger.info("Overriding target to jetson2 (Helper) for %s", action_type)
+                target_robot = 'jetson2'
             
             if human_message:
                 logger.info(f"Controller AI Message: {human_message}")
@@ -348,6 +402,13 @@ class ControllerAIService:
             task_location = obs_coords if obs_coords and target_robot == 'jetson2' else loc
             
             obs_type = obstacle_data.get('obstacle_type') or obstacle_data.get('message_type') or 'unknown'
+            lidar_data = obstacle_data.get('lidar_data') or {}
+            _obs_dist = (obs_coords or {}).get('obstacle_distance')
+            if _obs_dist is None:
+                _obs_dist = lidar_data.get('nearest_distance')
+            _obs_angle = (obs_coords or {}).get('obstacle_angle_deg')
+            if _obs_angle is None:
+                _obs_angle = lidar_data.get('obstacle_direction')
             command = {
                 "command_id": str(uuid.uuid4()),
                 "timestamp": datetime.now().isoformat(),
@@ -359,12 +420,26 @@ class ControllerAIService:
                 "obstacle_coordinates": obs_coords or loc,
                 "robot_position": loc,
                 "obstacle_type": obs_type,
+                "obstacle_distance": _obs_dist,
+                "obstacle_angle_deg": _obs_angle,
                 "ai_decision": decision_text,
                 "ai_reasoning": reasoning,
                 "ai_message": human_message or reasoning or decision_text,
                 "context_id": obstacle_data.get('context_id', str(uuid.uuid4())),
                 "ai_model": self.ollama_model
             }
+            _oc = command.get("obstacle_coordinates") or {}
+            _loc = command.get("location") or {}
+            logger.info(
+                "TRACK_COORD [CTRL->HLP] ctx=%s cmd=%s target=%s obstacle=(%s,%s) location=(%s,%s)",
+                command.get("context_id"),
+                command.get("command_id"),
+                target_robot,
+                _oc.get("x"),
+                _oc.get("y"),
+                _loc.get("x"),
+                _loc.get("y"),
+            )
             
             # Send command via MQTT (topic: robots/<robot_id>/command)
             topic = f"robots/{target_robot}/command"
@@ -404,7 +479,9 @@ class ControllerAIService:
             logger.info("Starting Controller AI Service...")
             logger.info(f"Connecting to MQTT broker at {self.mqtt_broker_host}:{self.mqtt_broker_port}")
             logger.info(f"Using Ollama AI at {self.ollama_host} with model {self.ollama_model}")
-            
+            # Ollama probe/warmup can block ~2 min — run in background so MQTT subscribes immediately
+            threading.Thread(target=self.setup_ollama, daemon=True, name="ollama-setup").start()
+
             self.client.connect(self.mqtt_broker_host, self.mqtt_broker_port, 60)
             self.client.loop_forever()
             
